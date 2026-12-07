@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
+import { PlaybackEngine, type EngineState, type PlaybackStep } from "../core/PlaybackEngine";
 
 interface PlayMusicProps {
   osmd: OpenSheetMusicDisplay | null;
@@ -7,114 +8,48 @@ interface PlayMusicProps {
   containerRef: RefObject<HTMLDivElement | null>;
 }
 
-interface PlaybackStep {
-  start: number;
-  length: number;
-  frequencies: number[];
-}
+const BPM_STEP = 1;
+const MIN_BPM = 20;
+const MAX_BPM = 300;
 
-type PlaybackStatus = "stopped" | "playing" | "paused";
+const playTone = (audioContext: AudioContext, frequency: number, startTime: number, duration: number): OscillatorNode => {
+  const oscillator = audioContext.createOscillator();
+  const gain = audioContext.createGain();
+
+  oscillator.type = "triangle";
+  oscillator.frequency.value = frequency;
+  gain.gain.setValueAtTime(0.3, startTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+  oscillator.connect(gain).connect(audioContext.destination);
+  oscillator.start(startTime);
+  oscillator.stop(startTime + duration);
+  return oscillator;
+};
 
 export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const timerRef = useRef<number | null>(null);
-  const oscillatorsRef = useRef<OscillatorNode[]>([]);
+  const engineRef = useRef<PlaybackEngine | null>(null);
   const stepsRef = useRef<PlaybackStep[]>([]);
-  const indexRef = useRef(0);
-  const wholeNoteSecondsRef = useRef(2);
-  const stepStartedAtRef = useRef(0);
-  const stepMsRef = useRef(0);
-  const remainingMsRef = useRef<number | null>(null);
-  const [status, setStatus] = useState<PlaybackStatus>("stopped");
-  const statusRef = useRef<PlaybackStatus>("stopped");
+  const [status, setStatus] = useState<EngineState>("stopped");
+  const statusRef = useRef<EngineState>("stopped");
   statusRef.current = status;
+  const [bpm, setBpm] = useState(120);
   const userScrollingRef = useRef(false);
   const mouseHeldRef = useRef(false);
   const idleTimerRef = useRef<number | null>(null);
 
-  const clearSound = () => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    oscillatorsRef.current.forEach((oscillator) => oscillator.stop());
-    oscillatorsRef.current = [];
-  };
-
-  const pausePlayback = () => {
-    clearSound();
-    const elapsedMs = performance.now() - stepStartedAtRef.current;
-    remainingMsRef.current = Math.max(0, stepMsRef.current - elapsedMs);
-    setStatus("paused");
-  };
-
-  const resetPlayback = () => {
-    clearSound();
-    indexRef.current = 0;
-    remainingMsRef.current = null;
-    osmd?.cursor?.reset();
-    osmd?.cursor?.hide();
-    containerRef.current?.scrollTo({ top: 0 });
-    setStatus("stopped");
-  };
-
   useEffect(() => {
     return () => {
-      resetPlayback();
+      engineRef.current?.reset();
+      engineRef.current = null;
       stepsRef.current = [];
     };
   }, [source]);
 
-  const playTone = (audioContext: AudioContext, frequency: number, seconds: number) => {
-    const oscillator = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-    const now = audioContext.currentTime;
-
-    oscillator.type = "triangle";
-    oscillator.frequency.value = frequency;
-    gain.gain.setValueAtTime(0.3, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
-
-    oscillator.connect(gain).connect(audioContext.destination);
-    oscillator.start(now);
-    oscillator.stop(now + seconds);
-    oscillatorsRef.current.push(oscillator);
-  };
-
-  const playStep = (audioContext: AudioContext, cursor: OpenSheetMusicDisplay["cursor"]) => {
-    const steps = stepsRef.current;
-    const index = indexRef.current;
-    if (index >= steps.length) {
-      resetPlayback();
-      return;
-    }
-
-    if (!userScrollingRef.current) followCursor(cursor);
-    const step = steps[index];
-    const nextStart = steps[index + 1]?.start ?? step.start + step.length;
-    const fullMs = (nextStart - step.start) * wholeNoteSecondsRef.current * 1000;
-    const durationMs = remainingMsRef.current ?? fullMs;
-    remainingMsRef.current = null;
-
-    stepMsRef.current = durationMs;
-    stepStartedAtRef.current = performance.now();
-    step.frequencies.forEach((frequency) => playTone(audioContext, frequency, durationMs / 1000));
-
-    timerRef.current = window.setTimeout(() => {
-      indexRef.current += 1;
-      cursor.next();
-      playStep(audioContext, cursor);
-    }, durationMs);
-  };
-
-  const prepareSteps = (osmd: OpenSheetMusicDisplay) => {
+  const readSteps = (osmd: OpenSheetMusicDisplay) => {
     if (osmd.cursors.length === 0) {
       osmd.enableOrDisableCursors(true);
     }
-    if (stepsRef.current.length > 0) return;
-
-    const bpm = osmd.Sheet.HasBPMInfo ? osmd.Sheet.getExpressionsStartTempoInBPM() : 120;
-    wholeNoteSecondsRef.current = (4 * 60) / bpm;
 
     // Read every step first, so each one lasts until the next step starts
     const cursor = osmd.cursor;
@@ -122,15 +57,18 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     cursor.reset();
     while (!cursor.Iterator.EndReached) {
       const notes = cursor.NotesUnderCursor();
+      // A rest in another staff (e.g. a whole-measure rest) must not stretch the notes that actually sound
+      const sounding = notes.filter((note) => !note.isRest());
+      const lengths = (sounding.length > 0 ? sounding : notes).map((note) => note.Length.RealValue);
       steps.push({
         start: cursor.Iterator.currentTimeStamp.RealValue,
-        length: Math.max(0, ...notes.map((note) => note.Length.RealValue)),
-        frequencies: notes.filter((note) => !note.isRest()).map((note) => note.Pitch.Frequency),
+        length: Math.max(0, ...lengths),
+        frequencies: sounding.map((note) => note.Pitch.Frequency),
       });
       cursor.next();
     }
     cursor.reset();
-    stepsRef.current = steps;
+    return steps;
   };
 
   const followCursor = (cursor: OpenSheetMusicDisplay["cursor"], instant = false) => {
@@ -149,42 +87,66 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     });
   };
 
-  const moveCursorTo = (osmd: OpenSheetMusicDisplay, index: number) => {
+  const showStep = (osmd: OpenSheetMusicDisplay, index: number) => {
     const cursor = osmd.cursor;
-    cursor.reset();
-    for (let i = 0; i < index; i++) {
+    const target = stepsRef.current[index];
+    if (!target) return;
+
+    // Compare with the cursor's real position, so a drifted position can't leave it on the wrong note
+    if (cursor.Iterator.currentTimeStamp.RealValue > target.start + 1e-6) {
+      cursor.reset();
+    }
+    while (!cursor.Iterator.EndReached && cursor.Iterator.currentTimeStamp.RealValue < target.start - 1e-6) {
       cursor.next();
     }
-    indexRef.current = index;
-    remainingMsRef.current = null;
     cursor.show();
-    followCursor(cursor);
+    if (!userScrollingRef.current) followCursor(cursor);
   };
 
-  const getAudioContext = async () => {
-    if (!audioContextRef.current) {
-      audioContextRef.current = new AudioContext();
+  const getEngine = (osmd: OpenSheetMusicDisplay) => {
+    if (!engineRef.current) {
+      const sheetBpm = osmd.Sheet.HasBPMInfo ? osmd.Sheet.getExpressionsStartTempoInBPM() : 120;
+      stepsRef.current = readSteps(osmd);
+      engineRef.current = new PlaybackEngine(
+        stepsRef.current,
+        sheetBpm,
+        (index) => showStep(osmd, index),
+        playTone,
+        () => {
+          osmd.cursor.reset();
+          osmd.cursor.hide();
+          containerRef.current?.scrollTo({ top: 0 });
+          setStatus("stopped");
+        },
+      );
+      setBpm(sheetBpm);
     }
-    const audioContext = audioContextRef.current;
-    if (audioContext.state === "suspended") {
-      await audioContext.resume();
-    }
-    return audioContext;
+    return engineRef.current;
   };
 
   const togglePlayback = async () => {
-    if (status === "playing") {
-      pausePlayback();
-      return;
-    }
-
     if (!osmd) return;
 
-    const audioContext = await getAudioContext();
-    prepareSteps(osmd);
-    osmd.cursor.show();
-    setStatus("playing");
-    playStep(audioContext, osmd.cursor);
+    const engine = getEngine(osmd);
+    if (status === "playing") {
+      engine.pause();
+      setStatus("paused");
+    } else if (status === "paused") {
+      engine.resume();
+      setStatus("playing");
+    } else {
+      setStatus("playing");
+      await engine.start();
+    }
+  };
+
+  const changeBpm = (delta: number) => {
+    if (!osmd) return;
+
+    const engine = getEngine(osmd);
+    const next = Math.min(MAX_BPM, Math.max(MIN_BPM, engine.currentBpm + delta));
+    engine.setBpm(next);
+    setBpm(next);
   };
 
   const seekToClickedNote = (event: MouseEvent) => {
@@ -202,18 +164,13 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     const voiceEntry = osmd.GraphicSheet.GetNearestVoiceEntry(position);
     if (!voiceEntry) return;
 
-    prepareSteps(osmd);
+    const engine = getEngine(osmd);
     const timestamp = voiceEntry.parentStaffEntry.getAbsoluteTimestamp().RealValue;
     let index = 0;
     stepsRef.current.forEach((step, i) => {
       if (step.start <= timestamp + 1e-6) index = i;
     });
-
-    clearSound();
-    moveCursorTo(osmd, index);
-    if (status === "playing" && audioContextRef.current) {
-      playStep(audioContextRef.current, osmd.cursor);
-    }
+    engine.seek(index);
   };
 
   const seekRef = useRef(seekToClickedNote);
@@ -303,13 +260,34 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
         type="button"
         aria-label="Reset"
         disabled={status === "stopped"}
-        onClick={resetPlayback}
+        onClick={() => engineRef.current?.reset()}
         className={`${buttonClass} w-10 h-9`}
       >
         <svg viewBox="0 0 24 24" className="w-6 h-6" fill="currentColor" aria-hidden="true">
           <rect x="5" y="5" width="14" height="14" rx="2" />
         </svg>
       </button>
+      <div className="flex items-center gap-2 ml-auto">
+        <button
+          type="button"
+          aria-label="Slower"
+          disabled={!osmd || bpm <= MIN_BPM}
+          onClick={() => changeBpm(-BPM_STEP)}
+          className={`${buttonClass} w-9 h-9 text-lg font-bold`}
+        >
+          -
+        </button>
+        <span className="w-20 text-center font-semibold text-blue-700">{bpm} BPM</span>
+        <button
+          type="button"
+          aria-label="Faster"
+          disabled={!osmd || bpm >= MAX_BPM}
+          onClick={() => changeBpm(BPM_STEP)}
+          className={`${buttonClass} w-9 h-9 text-lg font-bold`}
+        >
+          +
+        </button>
+      </div>
     </div>
   );
 }
