@@ -1,3 +1,5 @@
+import type { Instrument, ToneHandle } from "./SoundPlayer";
+
 export interface PlaybackStep {
   start: number;
   length: number;
@@ -15,14 +17,14 @@ export class PlaybackEngine {
   private timerId: number | null = null;
   private readonly lookaheadSeconds = 0.1;
   private readonly tickMs = 25;
-  private oscillators: OscillatorNode[] = [];
+  private tones: ToneHandle[] = [];
   private scheduled: {index: number; start: number; end: number}[] = [];
 
   constructor(
     private readonly steps: PlaybackStep[],
     private bpm: number,
     private readonly onStep: (index: number) => void,
-    private readonly playTone: (audioContext: AudioContext, freq: number, startTime: number, duration: number) => OscillatorNode,
+    private readonly instrument: Instrument,
     private onStop: () => void,
   ) {}
 
@@ -94,10 +96,10 @@ export class PlaybackEngine {
   }
 
   private silence(): void {
-    for (const osc of this.oscillators){
-      osc.stop();
+    for (const tone of this.tones){
+      tone.stop();
     }
-    this.oscillators = [];
+    this.tones = [];
     this.scheduled = [];
     this.announcedIndex = 0;
   }
@@ -111,15 +113,17 @@ export class PlaybackEngine {
       this.bpm = newBpm;
     }
   }
-
+  // called by setInterval every 25ms to put notes in scheduled
   private scheduler(): void {
     if (this.state !== "playing" || !this.audioContext){
       return;
     }
+    // make the cursor move only when the start time for the note is now. Moving it when putting in the notes in scheduled will be 0.1 sec early
     while (this.announcedIndex < this.scheduled.length && this.scheduled[this.announcedIndex].start <= this.audioContext.currentTime){
       this.onStep(this.scheduled[this.announcedIndex].index);
       this.announcedIndex++;
     }
+    // if there's a note that's in the next 0.1 sec, put it in scheduled
     while (this.index < this.steps.length && this.nextNoteTime < this.audioContext.currentTime + this.lookaheadSeconds){
       const step = this.steps[this.index];
       const wholeNoteSeconds = 240 / this.bpm; // quarter note: 60/bpm, whole note = 4 quarter notes = 4 * 60 / bpm
@@ -128,10 +132,11 @@ export class PlaybackEngine {
       // instead of shifting the rest of the song later. The skipped step is still recorded so the cursor catches up.
       if (this.nextNoteTime >= this.audioContext.currentTime){
         for (const freq of step.frequencies){
-          this.oscillators.push(this.playTone(this.audioContext, freq, this.nextNoteTime, durationSeconds));
+          this.tones.push(this.instrument.play(this.audioContext, freq, this.nextNoteTime, durationSeconds));
         }
       }
       this.scheduled.push({index: this.index, start: this.nextNoteTime, end: this.nextNoteTime + durationSeconds});
+      // calculate nextNoteTime
       if (this.index + 1 < this.steps.length){
         const stepInterval = (this.steps[this.index + 1].start - step.start) * wholeNoteSeconds; // if there's a rest after the note
         this.nextNoteTime += stepInterval;
@@ -141,6 +146,7 @@ export class PlaybackEngine {
       }
       this.index++;
     }
+    // song finished
     if (this.index >= this.steps.length && this.audioContext.currentTime >= this.nextNoteTime){
       this.reset();
     }

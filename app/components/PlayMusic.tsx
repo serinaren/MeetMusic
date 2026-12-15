@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import { PlaybackEngine, type EngineState, type PlaybackStep } from "../core/PlaybackEngine";
+import { SynthInstrument } from "../core/SoundPlayer";
 
 interface PlayMusicProps {
   osmd: OpenSheetMusicDisplay | null;
@@ -12,20 +13,12 @@ const BPM_STEP = 1;
 const MIN_BPM = 20;
 const MAX_BPM = 300;
 
-const playTone = (audioContext: AudioContext, frequency: number, startTime: number, duration: number): OscillatorNode => {
-  const oscillator = audioContext.createOscillator();
-  const gain = audioContext.createGain();
-
-  oscillator.type = "triangle";
-  oscillator.frequency.value = frequency;
-  gain.gain.setValueAtTime(0.3, startTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
-
-  oscillator.connect(gain).connect(audioContext.destination);
-  oscillator.start(startTime);
-  oscillator.stop(startTime + duration);
-  return oscillator;
-};
+const instrument = new SynthInstrument({
+  partials: [1.0, 0.45, 0.25, 0.15, 0.08],
+  cutoff: 1600,
+  attack: 0.08,
+  release: 0.01,
+});
 
 export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
   const engineRef = useRef<PlaybackEngine | null>(null);
@@ -81,6 +74,8 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     if (target.height === 0) return;
 
     const offset = target.top + target.height / 2 - (frame.top + frame.height / 2);
+    // Only scroll when the cursor drifts away from the middle. Otherwise every note starts a small smooth scroll and the sheet jitters
+    if (!instant && Math.abs(offset) < frame.height * 0.25) return;
     container.scrollTo({
       top: container.scrollTop + offset,
       behavior: instant ? "auto" : "smooth",
@@ -111,7 +106,7 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
         stepsRef.current,
         sheetBpm,
         (index) => showStep(osmd, index),
-        playTone,
+        instrument,
         () => {
           osmd.cursor.reset();
           osmd.cursor.hide();
