@@ -32,3 +32,4 @@ I've tried a couple websites that did similar things, they all have advantages, 
     2. Cursor: the row with the cursor should be in the middle, but should allow the user to scroll the sheet. After the user stops scrolling for 1.5 seconds, return to the cursor. 
     3. Buttons: `⏹` resets to the begining. `▶ / ⏸` if stopped then play, if playing then pause, if paused then resume.
     4. Tempo: If there's a bpm on the music sheet then use it, otherwise default to 120. Change bpm by 1 when `-` or `+` get pressed. Bpm range is 20-300.
+    5. Manage `synth-processor`.

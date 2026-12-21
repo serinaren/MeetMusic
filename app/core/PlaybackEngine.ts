@@ -24,7 +24,7 @@ export class PlaybackEngine {
     private readonly steps: PlaybackStep[],
     private bpm: number,
     private readonly onStep: (index: number) => void,
-    private readonly instrument: Instrument,
+    private instrument: Instrument,
     private onStop: () => void,
   ) {}
 
@@ -36,7 +36,14 @@ export class PlaybackEngine {
       this.audioContext = new AudioContext();
     }
     this.state = "playing";
-    await this.audioContext.resume();
+    try {
+      await this.audioContext.resume();
+      await this.instrument.initialize?.(this.audioContext);
+    } catch (error) {
+      this.state = "stopped";
+      this.onStop();
+      throw error;
+    }
     if (this.state !== "playing"){
       return
     }
@@ -45,14 +52,30 @@ export class PlaybackEngine {
     this.scheduler();
   }
 
-  resume(): void {
+  async resume(): Promise<void> {
     if (this.state !== "paused" || !this.audioContext){
       return;
     }
-    this.audioContext.resume();
     this.state = "playing";
+    try {
+      await this.audioContext.resume();
+      await this.instrument.initialize?.(this.audioContext);
+    } catch (error) {
+      this.state = "paused";
+      throw error;
+    }
+    if (this.state !== "playing") {
+      return;
+    }
     this.nextNoteTime = this.audioContext.currentTime + 0.05;
     this.timerId = window.setInterval(() => this.scheduler(), this.tickMs);
+  }
+
+  setInstrument(instrument: Instrument): void {
+    if (this.state === "playing") {
+      this.pause();
+    }
+    this.instrument = instrument;
   }
 
   pause(): void {
