@@ -2,6 +2,9 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import { PlaybackEngine, type EngineState, type PlaybackStep } from "../core/PlaybackEngine";
 import { SynthInstrument, type Instrument, type SynthOptions } from "../core/SoundPlayer";
+import { SampleInstrument } from "./SampleInstrument";
+import { PlaybackControls } from "./PlaybackControls";
+import { CustomSynthPanel, type InstrumentImplementation } from "./CustomSynthPanel";
 
 interface PlayMusicProps {
   osmd: OpenSheetMusicDisplay | null;
@@ -81,8 +84,6 @@ class ManualSynthInstrument implements Instrument {
   }
 }
 
-type InstrumentImplementation = "webAudio" | "audioWorklet";
-
 const parsePartials = (value: string): number[] | null => {
   const partials = value.split(",").map((part) => Number(part.trim()));
   if (partials.length === 0 || partials.some((part) => !Number.isFinite(part) || part < 0)) {
@@ -98,10 +99,17 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
   const statusRef = useRef<EngineState>("stopped");
   statusRef.current = status;
   const [bpm, setBpm] = useState(120);
+  const [bpmInput, setBpmInput] = useState("120");
   const bpmRef = useRef<number | null>(null);
+  const [tempoRatioInput, setTempoRatioInput] = useState("1.00");
+  const tempoRatioRef = useRef(1);
+  const bpmEditingRef = useRef(false);
+  const [sheetZoom, setSheetZoom] = useState(100);
   const [instrumentMenu, setInstrumentMenu] = useState("");
+  const [selectedInstrumentLabel, setSelectedInstrumentLabel] = useState("Piano");
   const [implementation, setImplementation] = useState<InstrumentImplementation>("webAudio");
   const implementationRef = useRef<InstrumentImplementation>("webAudio");
+  const sampleInstrumentRef = useRef<string | null>("acoustic_grand_piano");
   const [options, setOptions] = useState<SynthOptions>(synthOptions);
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -110,8 +118,12 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
   const userScrollingRef = useRef(false);
   const mouseHeldRef = useRef(false);
   const idleTimerRef = useRef<number | null>(null);
+  const currentStepRef = useRef(0);
 
   const createInstrument = (type: InstrumentImplementation): Instrument => {
+    if (sampleInstrumentRef.current) {
+      return new SampleInstrument(sampleInstrumentRef.current);
+    }
     return type === "webAudio"
       ? new SynthInstrument(() => optionsRef.current)
       : new ManualSynthInstrument(() => optionsRef.current);
@@ -123,6 +135,8 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
       engineRef.current = null;
       stepsRef.current = [];
       bpmRef.current = null;
+      tempoRatioRef.current = 1;
+      setTempoRatioInput("1.00");
     };
   }, [source]);
 
@@ -148,6 +162,30 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
       cursor.next();
     }
     cursor.reset();
+
+    let tempo = osmd.Sheet.HasBPMInfo ? osmd.Sheet.getExpressionsStartTempoInBPM() : 120;
+    const tempoExpressions = osmd.Sheet.TimestampSortedTempoExpressionsList
+      .map((expression) => ({
+        timestamp: expression.AbsolutePlaybackTimestamp.RealValue,
+        bpm: expression.PlaybackTempoInBpm
+          || expression.InstantaneousTempo?.TempoInQuarterNotesPerMinute,
+      }))
+      .filter((event) => event.bpm > 0)
+      .sort((a, b) => a.timestamp - b.timestamp);
+    let tempoIndex = 0;
+    for (const step of steps) {
+      const previousTempo = tempo;
+      while (
+        tempoIndex < tempoExpressions.length
+        && tempoExpressions[tempoIndex].timestamp <= step.start + 1e-6
+      ) {
+        tempo = tempoExpressions[tempoIndex].bpm;
+        tempoIndex++;
+      }
+      step.bpm = tempo;
+      step.bpmChange = tempo !== previousTempo;
+    }
+
     return steps;
   };
 
@@ -173,6 +211,16 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     const cursor = osmd.cursor;
     const target = stepsRef.current[index];
     if (!target) return;
+    currentStepRef.current = index;
+    if (target.bpm) {
+      const nextBpm = target.bpm * tempoRatioRef.current;
+      const clampedBpm = Math.min(MAX_BPM, Math.max(MIN_BPM, nextBpm));
+      bpmRef.current = clampedBpm;
+      setBpm(clampedBpm);
+      if (!bpmEditingRef.current) {
+        setBpmInput(String(Math.round(clampedBpm * 100) / 100));
+      }
+    }
 
     // Compare with the cursor's real position, so a drifted position can't leave it on the wrong note
     if (cursor.Iterator.currentTimeStamp.RealValue > target.start + 1e-6) {
@@ -188,8 +236,8 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
   const getEngine = (osmd: OpenSheetMusicDisplay) => {
     if (!engineRef.current) {
       const sheetBpm = osmd.Sheet.HasBPMInfo ? osmd.Sheet.getExpressionsStartTempoInBPM() : 120;
-      const startingBpm = bpmRef.current ?? sheetBpm;
       stepsRef.current = readSteps(osmd);
+      const startingBpm = (stepsRef.current[0]?.bpm ?? sheetBpm) * tempoRatioRef.current;
       engineRef.current = new PlaybackEngine(
         stepsRef.current,
         startingBpm,
@@ -204,6 +252,7 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
       );
       bpmRef.current = startingBpm;
       setBpm(startingBpm);
+      setBpmInput(String(startingBpm));
     }
     return engineRef.current;
   };
@@ -230,13 +279,75 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     const engine = getEngine(osmd);
     const next = Math.min(MAX_BPM, Math.max(MIN_BPM, engine.currentBpm + delta));
     engine.setBpm(next);
+    tempoRatioRef.current = engine.currentTempoRatio;
+    setTempoRatioInput(engine.currentTempoRatio.toFixed(2));
     bpmRef.current = next;
     setBpm(next);
+    setBpmInput(String(next));
+  };
+
+  const commitBpm = () => {
+    const entered = Number(bpmInput);
+    if (!Number.isFinite(entered) || !osmd) {
+      setBpmInput(String(bpm));
+      return;
+    }
+
+    const next = Math.min(MAX_BPM, Math.max(MIN_BPM, Math.round(entered)));
+    const engine = getEngine(osmd);
+    engine.setBpm(next);
+    tempoRatioRef.current = engine.currentTempoRatio;
+    setTempoRatioInput(engine.currentTempoRatio.toFixed(2));
+    bpmRef.current = next;
+    setBpm(next);
+    setBpmInput(String(next));
+  };
+
+  const commitTempoRatio = () => {
+    const entered = Number(tempoRatioInput);
+    if (!Number.isFinite(entered) || entered <= 0 || !osmd) {
+      setTempoRatioInput(tempoRatioRef.current.toFixed(2));
+      return;
+    }
+
+    const ratio = Math.round(entered * 100) / 100;
+    const engine = getEngine(osmd);
+    engine.setTempoRatio(ratio);
+    tempoRatioRef.current = engine.currentTempoRatio;
+    setTempoRatioInput(engine.currentTempoRatio.toFixed(2));
+    const nextBpm = engine.currentBpm;
+    bpmRef.current = nextBpm;
+    setBpm(nextBpm);
+    setBpmInput(String(Math.round(nextBpm * 100) / 100));
+  };
+
+  const changeSheetZoom = (nextZoom: number) => {
+    if (!osmd) return;
+    osmd.Zoom = nextZoom / 100;
+    osmd.render();
+    setSheetZoom(nextZoom);
+    showStep(osmd, currentStepRef.current);
   };
 
   const changeInstrument = (type: string) => {
     if (type !== "custom") return;
+    sampleInstrumentRef.current = null;
+    engineRef.current?.setInstrument(createInstrument(implementation));
+    if (status === "playing") {
+      setStatus("paused");
+    }
+    setSelectedInstrumentLabel("Custom Synth");
     setInstrumentMenu(type);
+  };
+
+  const chooseSampleInstrument = (name: string, label: string) => {
+    sampleInstrumentRef.current = name;
+    engineRef.current?.setInstrument(new SampleInstrument(name));
+    if (status === "playing") {
+      setStatus("paused");
+    }
+    setSelectedInstrumentLabel(label);
+    setInstrumentMenu("");
   };
 
   const changeImplementation = (next: InstrumentImplementation) => {
@@ -277,12 +388,12 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     const ctm = svg?.getScreenCTM();
     if (!osmd || !svg || !ctm) return;
 
-    // OSMD positions are in units, where 1 unit = 10 px at zoom 1
+    // The SVG CTM already contains the current zoom, so only convert SVG pixels to OSMD units.
     const clicked = svg.createSVGPoint();
     clicked.x = event.clientX;
     clicked.y = event.clientY;
     const local = clicked.matrixTransform(ctm.inverse());
-    const position = { x: local.x / (10 * osmd.Zoom), y: local.y / (10 * osmd.Zoom) } as PointF2D;
+    const position = { x: local.x / 10, y: local.y / 10 } as PointF2D;
 
     const voiceEntry = osmd.GraphicSheet.GetNearestVoiceEntry(position);
     if (!voiceEntry) return;
@@ -356,267 +467,47 @@ export function PlayMusic({ osmd, source, containerRef }: PlayMusicProps) {
     };
   }, [containerRef]);
 
-  const buttonClass =
-    "inline-flex items-center justify-center bg-blue-600 text-white hover:bg-blue-500 hover:-rotate-1 hover:-translate-y-1 hover:shadow-[0_6px_0_#1d4ed8] active:translate-y-1 active:shadow-[0_1px_0_#1d4ed8] disabled:opacity-50 disabled:hover:translate-y-0 disabled:hover:rotate-0 rounded-xl cursor-pointer transition duration-200 shadow-[0_4px_0_#1d4ed8]";
-
   return (
     <>
-      <div className="bg-blue-50 rounded-xl shadow-md border border-blue-100 p-4 mb-6 flex items-center gap-3">
-      <button
-        type="button"
-        aria-label={status === "playing" ? "Pause" : "Play"}
-        disabled={!osmd}
-        onClick={togglePlayback}
-        className={`${buttonClass} w-14 h-12`}
-      >
-        {status === "playing" ? (
-          <svg viewBox="0 0 24 24" className="w-10 h-10" fill="currentColor" aria-hidden="true">
-            <rect x="6" y="4" width="4" height="16" />
-            <rect x="14" y="4" width="4" height="16" />
-          </svg>
-        ) : (
-          <svg viewBox="0 0 24 24" className="w-10 h-10" fill="currentColor" aria-hidden="true">
-            <polygon points="6,4 20,12 6,20" />
-          </svg>
-        )}
-      </button>
-      <button
-        type="button"
-        aria-label="Reset"
-        disabled={status === "stopped"}
-        onClick={() => engineRef.current?.reset()}
-        className={`${buttonClass} w-10 h-9`}
-      >
-        <svg viewBox="0 0 24 24" className="w-6 h-6" fill="currentColor" aria-hidden="true">
-          <rect x="5" y="5" width="14" height="14" rx="2" />
-        </svg>
-      </button>
-      <div className="flex items-center gap-2 ml-auto">
-        <button
-          type="button"
-          aria-label="Slower"
-          disabled={!osmd || bpm <= MIN_BPM}
-          onClick={() => changeBpm(-BPM_STEP)}
-          className={`${buttonClass} w-9 h-9 text-lg font-bold`}
-        >
-          -
-        </button>
-        <span className="w-20 text-center font-semibold text-blue-700">{bpm} BPM</span>
-        <button
-          type="button"
-          aria-label="Faster"
-          disabled={!osmd || bpm >= MAX_BPM}
-          onClick={() => changeBpm(BPM_STEP)}
-          className={`${buttonClass} w-9 h-9 text-lg font-bold`}
-        >
-          +
-        </button>
-      </div>
-      <select
-        aria-label="Instrument"
-        value={instrumentMenu}
-        disabled={!osmd}
-        onChange={(event) => changeInstrument(event.target.value)}
-        className="h-10 rounded-xl border border-blue-200 bg-white px-3 font-semibold text-blue-700 outline-none cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <option value="" disabled>Instrument</option>
-        <option value="custom">Custom Synth</option>
-      </select>
-      </div>
+      <PlaybackControls
+        osmdReady={Boolean(osmd)}
+        status={status}
+        bpm={bpm}
+        bpmInput={bpmInput}
+        tempoRatioInput={tempoRatioInput}
+        selectedInstrumentLabel={selectedInstrumentLabel}
+        sheetZoom={sheetZoom}
+        onTogglePlayback={togglePlayback}
+        onReset={() => engineRef.current?.reset()}
+        onChangeBpm={changeBpm}
+        onBpmFocus={() => {
+          bpmEditingRef.current = true;
+        }}
+        onBpmChange={setBpmInput}
+        onBpmCommit={() => {
+          bpmEditingRef.current = false;
+          commitBpm();
+        }}
+        onBpmEscape={() => setBpmInput(String(bpm))}
+        onRatioChange={setTempoRatioInput}
+        onRatioCommit={commitTempoRatio}
+        onRatioEscape={() => setTempoRatioInput(tempoRatioRef.current.toFixed(2))}
+        onChooseInstrument={chooseSampleInstrument}
+        onOpenCustomSynth={() => changeInstrument("custom")}
+        onSheetZoomChange={changeSheetZoom}
+      />
       {instrumentMenu === "custom" && (
-        <aside className="fixed right-6 top-24 z-30 w-80 max-h-[calc(100vh-7rem)] overflow-y-auto rounded-2xl border border-blue-200 bg-blue-50 p-5 shadow-xl">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-lg font-bold text-blue-950">Custom Synth</h2>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={resetSynthOptions}
-                className="rounded-lg bg-white px-3 py-1.5 font-semibold text-blue-700 hover:bg-blue-100"
-              >
-                Reset
-              </button>
-              <button
-                type="button"
-                aria-label="Close custom synth controls"
-                onClick={() => setInstrumentMenu("")}
-                className="flex h-8 w-8 items-center justify-center rounded-lg bg-white text-xl font-bold text-blue-700 hover:bg-blue-100"
-              >
-                ×
-              </button>
-            </div>
-          </div>
-          <div className="mb-5 flex gap-2">
-            <button
-              type="button"
-              aria-pressed={implementation === "webAudio"}
-              onClick={() => changeImplementation("webAudio")}
-              className={`flex-1 rounded-lg px-3 py-2 font-semibold transition ${
-                implementation === "webAudio"
-                  ? "bg-blue-600 text-white"
-                  : "bg-white text-blue-700 hover:bg-blue-100"
-              }`}
-            >
-              Web Audio
-            </button>
-            <button
-              type="button"
-              aria-pressed={implementation === "audioWorklet"}
-              onClick={() => changeImplementation("audioWorklet")}
-              className={`flex-1 rounded-lg px-3 py-2 font-semibold transition ${
-                implementation === "audioWorklet"
-                  ? "bg-blue-600 text-white"
-                  : "bg-white text-blue-700 hover:bg-blue-100"
-              }`}
-            >
-              AudioWorklet
-            </button>
-          </div>
-
-          <div className="space-y-5 text-sm text-blue-950">
-            <label className="block">
-              <span className="mb-1 flex justify-between font-semibold">
-                <span>Cutoff</span>
-                <span>{options.cutoff} Hz</span>
-              </span>
-              <input
-                type="range"
-                min="100"
-                max="8000"
-                step="50"
-                value={options.cutoff}
-                onChange={(event) => changeOption("cutoff", Number(event.target.value))}
-                className="w-full accent-blue-600"
-              />
-            </label>
-
-            <label className="block">
-              <span className="mb-1 flex justify-between font-semibold">
-                <span>Attack</span>
-                <span>{options.attack.toFixed(2)} s</span>
-              </span>
-              <input
-                type="range"
-                min="0.001"
-                max="2"
-                step="0.01"
-                value={options.attack}
-                onChange={(event) => changeOption("attack", Number(event.target.value))}
-                className="w-full accent-blue-600"
-              />
-            </label>
-
-            <label className="block">
-              <span className="mb-1 flex justify-between font-semibold">
-                <span>Release</span>
-                <span>{options.release.toFixed(2)} s</span>
-              </span>
-              <input
-                type="range"
-                min="0.001"
-                max="3"
-                step="0.01"
-                value={options.release}
-                onChange={(event) => changeOption("release", Number(event.target.value))}
-                className="w-full accent-blue-600"
-              />
-            </label>
-
-            <label className="flex items-center gap-2 font-semibold">
-              <input
-                type="checkbox"
-                checked={options.vibratoEnabled}
-                onChange={(event) => changeOption("vibratoEnabled", event.target.checked)}
-                className="accent-blue-600"
-              />
-              Vibrato
-            </label>
-
-            {options.vibratoEnabled && (
-              <div className="space-y-5 border-l-2 border-blue-200 pl-4">
-                <label className="block">
-                  <span className="mb-1 flex justify-between font-semibold">
-                    <span>Speed</span>
-                    <span>{options.vibratoSpeed.toFixed(1)} Hz</span>
-                  </span>
-                  <input
-                    type="range"
-                    min="0.5"
-                    max="15"
-                    step="0.1"
-                    value={options.vibratoSpeed}
-                    onChange={(event) => changeOption("vibratoSpeed", Number(event.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="mb-1 flex justify-between font-semibold">
-                    <span>Depth</span>
-                    <span>{(options.vibratoDepth * 100).toFixed(1)}%</span>
-                  </span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="0.03"
-                    step="0.001"
-                    value={options.vibratoDepth}
-                    onChange={(event) => changeOption("vibratoDepth", Number(event.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="mb-1 flex justify-between font-semibold">
-                    <span>Start delay</span>
-                    <span>{options.vibratoDelay.toFixed(2)} s</span>
-                  </span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="1.5"
-                    step="0.05"
-                    value={options.vibratoDelay}
-                    onChange={(event) => changeOption("vibratoDelay", Number(event.target.value))}
-                    className="w-full accent-blue-600"
-                  />
-                </label>
-              </div>
-            )}
-
-            <label className="block font-semibold">
-              <span className="mb-1 block">Wave</span>
-              <select
-                value={options.waveform}
-                onChange={(event) => changeOption("waveform", event.target.value as OscillatorType)}
-                className="w-full rounded-lg border border-blue-200 bg-white px-3 py-2 font-normal outline-none"
-              >
-                <option value="sine">Sine</option>
-                <option value="triangle">Triangle</option>
-                <option value="square">Square</option>
-                <option value="sawtooth">Sawtooth</option>
-              </select>
-            </label>
-
-            <label className="block font-semibold">
-              <span className="mb-1 block">Partials</span>
-              <input
-                type="text"
-                value={partialsInput}
-                onChange={(event) => changePartials(event.target.value)}
-                className={`w-full rounded-lg border bg-white px-3 py-2 font-normal outline-none ${
-                  partialsError ? "border-red-500" : "border-blue-200"
-                }`}
-                aria-invalid={partialsError}
-                placeholder="1, 0.45, 0.25"
-              />
-              {partialsError && (
-                <span className="mt-1 block text-xs font-normal text-red-600">
-                  Enter comma-separated positive or zero numbers.
-                </span>
-              )}
-            </label>
-          </div>
-        </aside>
+        <CustomSynthPanel
+          implementation={implementation}
+          options={options}
+          partialsInput={partialsInput}
+          partialsError={partialsError}
+          onClose={() => setInstrumentMenu("")}
+          onReset={resetSynthOptions}
+          onImplementationChange={changeImplementation}
+          onOptionChange={changeOption}
+          onPartialsChange={changePartials}
+        />
       )}
     </>
   );

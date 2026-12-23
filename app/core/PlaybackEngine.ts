@@ -4,17 +4,22 @@ export interface PlaybackStep {
   start: number;
   length: number;
   frequencies: number[];
+  bpm?: number;
+  bpmChange?: boolean;
 }
 
 export type EngineState = "stopped" | "playing" | "paused";
 
 export class PlaybackEngine {
+  private readonly minBpm = 20;
+  private readonly maxBpm = 300;
   private audioContext: AudioContext | null = null;
   private state: EngineState = "stopped";
   private index = 0;
   private announcedIndex = 0;
   private nextNoteTime = 0;
   private timerId: number | null = null;
+  private tempoRatio = 1;
   private readonly lookaheadSeconds = 0.1;
   private readonly tickMs = 25;
   private tones: ToneHandle[] = [];
@@ -112,6 +117,7 @@ export class PlaybackEngine {
   seek(index: number): void {
     this.silence();
     this.index = Math.max(0, Math.min(index, this.steps.length - 1));
+    this.applyStepTempo(this.index);
     if (this.state === "playing" && this.audioContext){
       this.nextNoteTime = this.audioContext.currentTime + 0.05;
     }
@@ -133,7 +139,35 @@ export class PlaybackEngine {
 
   setBpm(newBpm: number): void {
     if (newBpm > 0){
+      newBpm = Math.min(this.maxBpm, Math.max(this.minBpm, newBpm));
+      const scoreBpm = this.steps[this.index]?.bpm;
+      if (scoreBpm && scoreBpm > 0) {
+        this.tempoRatio = newBpm / scoreBpm;
+      }
       this.bpm = newBpm;
+    }
+  }
+
+  setTempoRatio(ratio: number): void {
+    if (ratio <= 0) return;
+    const scoreBpm = this.steps[this.index]?.bpm;
+    this.tempoRatio = scoreBpm && scoreBpm > 0
+      ? Math.min(this.maxBpm / scoreBpm, Math.max(this.minBpm / scoreBpm, ratio))
+      : ratio;
+    this.applyStepTempo(this.index);
+  }
+
+  get currentTempoRatio(): number {
+    return this.tempoRatio;
+  }
+
+  private applyStepTempo(index: number): void {
+    const scoreBpm = this.steps[index]?.bpm;
+    if (scoreBpm && scoreBpm > 0) {
+      this.bpm = Math.min(
+        this.maxBpm,
+        Math.max(this.minBpm, scoreBpm * this.tempoRatio),
+      );
     }
   }
   // called by setInterval every 25ms to put notes in scheduled
@@ -149,6 +183,7 @@ export class PlaybackEngine {
     // if there's a note that's in the next 0.1 sec, put it in scheduled
     while (this.index < this.steps.length && this.nextNoteTime < this.audioContext.currentTime + this.lookaheadSeconds){
       const step = this.steps[this.index];
+      this.applyStepTempo(this.index);
       const wholeNoteSeconds = 240 / this.bpm; // quarter note: 60/bpm, whole note = 4 quarter notes = 4 * 60 / bpm
       const durationSeconds = step.length * wholeNoteSeconds;
       // If the scheduler fell behind skip notes whose time has passed

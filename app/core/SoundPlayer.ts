@@ -105,23 +105,3 @@ export class SynthInstrument implements Instrument {
     };
   }
 }
-
-export interface SampleSpec {
-  frequency: number; // the pitch the recording was made at
-  url: string;
-}
-
-// Sampled instrument: load recordings, then pitch-shift the nearest one to the requested frequency
-export class SampleInstrument implements Instrument {
-  private readonly buffers: AudioBuffer[] = [];
-
-  constructor(private readonly samples: SampleSpec[]) {}
-
-  async load(audioContext: AudioContext): Promise<void> {
-    throw new Error("SampleInstrument.load is not implemented yet");
-  }
-
-  play(audioContext: AudioContext, frequency: number, startTime: number, duration: number): ToneHandle {
-    throw new Error("SampleInstrument.play is not implemented yet");
-  }
-}
